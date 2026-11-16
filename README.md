@@ -74,7 +74,9 @@ If an app grabs focus back in a tight loop (20 times in 3 s), NoFocusSteal leave
 
 **I use apps that run as administrator (WizTree, Task Manager, installers…).** Windows hides the clicks and keypresses that go to an administrator app from normal apps, and doesn't let a normal app take focus back from one. So while an administrator app has focus, NoFocusSteal lets switches away from it through instead of guessing, and it can't block an administrator app that steals focus. The log says when either happens. To cover these apps too, run NoFocusSteal as administrator (for example with a Task Scheduler task set to "Run with highest privileges" at log-on).
 
-**I use Remote Desktop, Mouse Without Borders, Synergy or an on-screen keyboard.** Their input is software-generated, so add `trustInjectedInput=true` to `%APPDATA%\NoFocusSteal\settings.ini`.
+**I control this PC remotely (RustDesk, AnyDesk, TeamViewer, VNC).** Their clicks and keypresses are software-generated, which NoFocusSteal normally ignores because faking a keypress is the classic focus-stealing trick. It recognises a remote session by the steady software-driven pointer movement and counts that input as yours until the pointer has been idle for a minute.
+
+**I use Remote Desktop, Mouse Without Borders, Synergy or an on-screen keyboard.** If something you open still gets blocked, add `trustInjectedInput=true` to `%APPDATA%\NoFocusSteal\settings.ini` to always count software-generated input as yours.
 
 **Where are the settings and log?** Settings: `%APPDATA%\NoFocusSteal\settings.ini` (plain text, commented). Log: `%LOCALAPPDATA%\NoFocusSteal\focus-log.csv` (rotates at 5 MB). Nothing is ever sent anywhere; the app has no network code at all.
 

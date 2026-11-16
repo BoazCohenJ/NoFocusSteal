@@ -141,7 +141,11 @@ internal sealed class InputTracker : NativeWindow, IDisposable
         HasAnyInput = true;
 
         if (IsIgnoring) return;
-        if (device == IntPtr.Zero && !TrustInjectedInput) return;
+        if (device == IntPtr.Zero && !TrustInjectedInput)
+        {
+            if (type == Native.RIM_TYPEMOUSE && IsMove(data)) NoteInjectedMove(time);
+            if (!RemoteControlActive(time)) return;
+        }
 
         if (type == Native.RIM_TYPEKEYBOARD)
         {
@@ -170,15 +174,59 @@ internal sealed class InputTracker : NativeWindow, IDisposable
 
             // Pointer movement matters when Windows is set to activate the window under the mouse
             // (X-Mouse / "focus follows mouse"). Mice report hundreds of moves a second, so thin them out.
-            ushort moveFlags = (ushort)Marshal.ReadInt16(_buffer, data);
-            int dx = Marshal.ReadInt32(_buffer, data + 12), dy = Marshal.ReadInt32(_buffer, data + 16);
-            bool moved = dx != 0 || dy != 0 || (moveFlags & 0x01) != 0; // MOUSE_MOVE_ABSOLUTE: tablets, touchpads
-            if (moved && (_moveCount == 0 || FocusPolicy.Elapsed(time, _lastMoveRecorded) >= 30))
+            if (IsMove(data) && (_moveCount == 0 || FocusPolicy.Elapsed(time, _lastMoveRecorded) >= 30))
             {
                 Push(_moves, ref _moveNext, ref _moveCount, time);
                 _lastMoveRecorded = time;
             }
         }
+    }
+
+    private bool IsMove(int data)
+    {
+        ushort moveFlags = (ushort)Marshal.ReadInt16(_buffer, data);
+        int dx = Marshal.ReadInt32(_buffer, data + 12), dy = Marshal.ReadInt32(_buffer, data + 16);
+        return dx != 0 || dy != 0 || (moveFlags & 0x01) != 0; // MOUSE_MOVE_ABSOLUTE: tablets, touchpads, remote tools
+    }
+
+    // Remote-control tools (RustDesk, AnyDesk, TeamViewer, VNC) deliver the remote user's input as software
+    // input. A focus thief fakes a keypress; it doesn't drive the pointer around for seconds on end. So while
+    // software-generated pointer movement keeps coming in, someone is at the controls and their input counts.
+    private const int RemoteMoveSamples = 16;
+    private const int RemoteMoveSpacingMs = 40;
+    private const int RemoteDetectSpanMs = 10000;
+    private const int RemoteIdleMs = 60000;
+    private readonly int[] _injectedMoves = new int[RemoteMoveSamples];
+    private int _injectedMoveCount, _injectedMoveNext;
+    private int? _remoteSince, _lastInjectedMove;
+
+    private void NoteInjectedMove(int time)
+    {
+        if (_lastInjectedMove.HasValue && FocusPolicy.Elapsed(time, _lastInjectedMove.Value) < RemoteMoveSpacingMs) return;
+        _lastInjectedMove = time;
+        Push(_injectedMoves, ref _injectedMoveNext, ref _injectedMoveCount, time);
+        if (_remoteSince == null && RemoteControlPattern(_injectedMoves, _injectedMoveCount, time))
+            _remoteSince = time;
+    }
+
+    /// <summary>Software-generated pointer movement looks like a person steering it remotely, and hasn't stopped for long.</summary>
+    public bool RemoteControlActive(int time)
+    {
+        if (_remoteSince == null || _lastInjectedMove == null) return false;
+        if (FocusPolicy.Elapsed(time, _lastInjectedMove.Value) <= RemoteIdleMs) return true;
+        _remoteSince = null;
+        _injectedMoveCount = 0;
+        return false;
+    }
+
+    /// <summary>A full history of thinned movement samples, all within a few seconds: sustained steering, not a
+    /// one-off nudge and not a mouse jiggler moving the pointer once a minute.</summary>
+    internal static bool RemoteControlPattern(int[] samples, int count, int now)
+    {
+        if (count < samples.Length) return false;
+        foreach (int t in samples)
+            if (FocusPolicy.Elapsed(now, t) > RemoteDetectSpanMs) return false;
+        return true;
     }
 
     private void OnKey(ushort vk, bool down, int time)
