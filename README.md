@@ -32,6 +32,8 @@ NoFocusSteal is a tiny tray app that puts focus back where you were typing the m
 
 ## Install
 
+> **Official downloads:** only get NoFocusSteal from this repository's [Releases page](https://github.com/BoazCohenJ/NoFocusSteal/releases) or through the links on [its website](https://boazcohenj.github.io/NoFocusSteal/). Copies offered anywhere else aren't from me and may contain malware. The real download is a single `NoFocusSteal.exe`, never a zip.
+
 1. Download [`NoFocusSteal.exe`](https://github.com/BoazCohenJ/NoFocusSteal/releases/latest/download/NoFocusSteal.exe) from the [latest release](https://github.com/BoazCohenJ/NoFocusSteal/releases/latest).
 2. Put it anywhere (for example `%LOCALAPPDATA%\NoFocusSteal\`) and run it.
 3. Right-click the tray icon and tick **Start with Windows**.
