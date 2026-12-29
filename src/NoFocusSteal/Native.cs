@@ -15,7 +15,9 @@ internal static class Native
     public const uint RIM_TYPEMOUSE = 0;
     public const uint RIM_TYPEKEYBOARD = 1;
     public const uint RIDEV_INPUTSINK = 0x00000100;
+    public const uint RIDEV_REMOVE = 0x00000001;
     public const ushort RI_KEY_BREAK = 0x01;
+    public const ushort RI_KEY_E0 = 0x02;
 
     public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     public const uint GA_ROOTOWNER = 3;

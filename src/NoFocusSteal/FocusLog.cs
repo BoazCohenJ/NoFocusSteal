@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 
@@ -67,7 +68,7 @@ internal sealed class FocusLog
             if (header)
                 w.WriteLine("Time,Result,Process,PID,Path,WindowTitle,WindowClass,Visible,PreviousProcess,PreviousTitle,Reason");
             w.WriteLine(string.Join(",",
-                e.Time.ToString("yyyy-MM-dd HH:mm:ss.fff"),
+                e.Time.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture),
                 e.VerdictText,
                 Csv(e.Window.ExeName),
                 e.Window.ProcessId,

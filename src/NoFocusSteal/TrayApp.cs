@@ -113,6 +113,7 @@ internal sealed class TrayApp : ApplicationContext
     {
         _settings.Policy.Mode = mode;
         _settings.Save();
+        _monitor.ApplySettings();
         SyncMenu();
         _form?.SyncMode();
     }
@@ -148,7 +149,7 @@ internal sealed class TrayApp : ApplicationContext
         {
             _form = new LogForm(_settings, _log, this) { Icon = LoadIcon(new Size(32, 32)) };
             if (!_monitor.InputRegistered)
-                _form.SetStatus("Warning: couldn't watch keyboard and mouse input, so nothing will be blocked.");
+                _form.Warning = "Warning: couldn't watch keyboard and mouse input, so nothing will be blocked.";
         }
         _form.Show();
         if (_form.WindowState == FormWindowState.Minimized) _form.WindowState = FormWindowState.Normal;

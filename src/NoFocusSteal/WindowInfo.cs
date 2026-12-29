@@ -69,13 +69,8 @@ internal sealed class WindowInfo
         {
             try
             {
-                sb.Clear();
-                uint len = (uint)sb.Capacity;
-                if (Native.QueryFullProcessImageName(process, 0, sb, ref len))
-                {
-                    info.ExePath = sb.ToString();
-                    info.ExeName = Path.GetFileName(info.ExePath);
-                }
+                info.ExePath = ImagePath(process, 512) ?? ImagePath(process, 32767) ?? "";
+                info.ExeName = Path.GetFileName(info.ExePath);
                 info.Elevated = IsElevated(process);
                 if (Native.GetProcessTimes(process, out long creation, out _, out _, out _) && creation > 0)
                 {
@@ -91,6 +86,13 @@ internal sealed class WindowInfo
         }
         if (info.ExeName.Length == 0) info.ExeName = info.ProcessId == 4 || info.ProcessId == 0 ? "System" : $"PID {info.ProcessId}";
         return info;
+    }
+
+    private static string ImagePath(IntPtr process, int capacity)
+    {
+        var sb = new StringBuilder(capacity);
+        uint len = (uint)capacity;
+        return Native.QueryFullProcessImageName(process, 0, sb, ref len) ? sb.ToString() : null;
     }
 
     public static readonly bool SelfElevated = IsElevated(System.Diagnostics.Process.GetCurrentProcess().Handle);

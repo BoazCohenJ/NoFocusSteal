@@ -22,23 +22,34 @@ internal sealed class InputTracker : NativeWindow, IDisposable
     private int _clickCount, _clickNext;
     private int _intentCount, _intentNext, _typingCount, _typingNext, _moveCount, _moveNext;
     private int _lastMoveRecorded;
-    private bool _ctrl, _alt, _win;
+    private bool _ctrl, _alt, _altGr, _win;
     private IntPtr _buffer = Marshal.AllocHGlobal(256);
     private uint _bufferSize = 256;
 
     public InputTracker()
     {
         CreateHandle(new CreateParams { Caption = "NoFocusSteal.Input", Parent = HWND_MESSAGE });
-        var devices = new[]
-        {
-            new Native.RAWINPUTDEVICE { UsagePage = 1, Usage = 2, Flags = Native.RIDEV_INPUTSINK, Target = Handle },
-            new Native.RAWINPUTDEVICE { UsagePage = 1, Usage = 6, Flags = Native.RIDEV_INPUTSINK, Target = Handle },
-        };
-        Registered = Native.RegisterRawInputDevices(devices, (uint)devices.Length,
-            (uint)Marshal.SizeOf(typeof(Native.RAWINPUTDEVICE)));
     }
 
-    public bool Registered { get; }
+    /// <summary>Starts or stops receiving input. Not started until the first call.</summary>
+    public void Listen(bool on)
+    {
+        uint flags = on ? Native.RIDEV_INPUTSINK : Native.RIDEV_REMOVE;
+        IntPtr target = on ? Handle : IntPtr.Zero;
+        var devices = new[]
+        {
+            new Native.RAWINPUTDEVICE { UsagePage = 1, Usage = 2, Flags = flags, Target = target },
+            new Native.RAWINPUTDEVICE { UsagePage = 1, Usage = 6, Flags = flags, Target = target },
+        };
+        bool ok = Native.RegisterRawInputDevices(devices, (uint)devices.Length,
+            (uint)Marshal.SizeOf(typeof(Native.RAWINPUTDEVICE)));
+        if (on) Registered = ok;
+        // Key releases aren't seen while stopped.
+        _ctrl = _alt = _altGr = _win = false;
+    }
+
+    /// <summary>False if Windows refused to report input, in which case nothing can be blocked.</summary>
+    public bool Registered { get; private set; } = true;
 
     /// <summary>Treat input synthesized by software (remote desktop tools, on-screen keyboards) like real input.
     /// Off by default, because the classic focus-stealing trick is to fake an Alt keypress.</summary>
@@ -52,13 +63,6 @@ internal sealed class InputTracker : NativeWindow, IDisposable
     private readonly int[] _any = new int[64];
     private int _anyCount, _anyNext;
     public bool HasAnyInput { get; private set; }
-
-    private DateTime _ignoreUntilUtc = DateTime.MinValue;
-
-    /// <summary>Ignore input for a moment while NoFocusSteal injects its own no-op key, so it isn't mistaken for the user.</summary>
-    public void IgnoreInputFor(int ms) => _ignoreUntilUtc = DateTime.UtcNow.AddMilliseconds(ms);
-
-    public bool IsIgnoring => DateTime.UtcNow < _ignoreUntilUtc;
 
     /// <summary>True if Raw Input reported something close to <paramref name="time"/>.</summary>
     public bool SawInputNear(int time)
@@ -135,12 +139,11 @@ internal sealed class InputTracker : NativeWindow, IDisposable
         IntPtr device = Marshal.ReadIntPtr(_buffer, 8);
         int data = (int)headerSize;
 
-        if (!HasAnyInput || FocusPolicy.Elapsed(time, LastAnyInput) >= 10)
+        if (!HasAnyInput || !FocusPolicy.Within(time, LastAnyInput, 9))
             Push(_any, ref _anyNext, ref _anyCount, time);
         LastAnyInput = time;
         HasAnyInput = true;
 
-        if (IsIgnoring) return;
         if (device == IntPtr.Zero && !TrustInjectedInput)
         {
             if (type == Native.RIM_TYPEMOUSE && IsMove(data)) NoteInjectedMove(time);
@@ -151,7 +154,7 @@ internal sealed class InputTracker : NativeWindow, IDisposable
         {
             ushort flags = (ushort)Marshal.ReadInt16(_buffer, data + 2);
             ushort vkey = (ushort)Marshal.ReadInt16(_buffer, data + 6);
-            OnKey(vkey, (flags & Native.RI_KEY_BREAK) == 0, time);
+            OnKey(vkey, (flags & Native.RI_KEY_BREAK) == 0, (flags & Native.RI_KEY_E0) != 0, time);
         }
         else if (type == Native.RIM_TYPEMOUSE)
         {
@@ -174,7 +177,7 @@ internal sealed class InputTracker : NativeWindow, IDisposable
 
             // Pointer movement matters when Windows is set to activate the window under the mouse
             // (X-Mouse / "focus follows mouse"). Mice report hundreds of moves a second, so thin them out.
-            if (IsMove(data) && (_moveCount == 0 || FocusPolicy.Elapsed(time, _lastMoveRecorded) >= 30))
+            if (IsMove(data) && (_moveCount == 0 || !FocusPolicy.Within(time, _lastMoveRecorded, 29)))
             {
                 Push(_moves, ref _moveNext, ref _moveCount, time);
                 _lastMoveRecorded = time;
@@ -202,7 +205,7 @@ internal sealed class InputTracker : NativeWindow, IDisposable
 
     private void NoteInjectedMove(int time)
     {
-        if (_lastInjectedMove.HasValue && FocusPolicy.Elapsed(time, _lastInjectedMove.Value) < RemoteMoveSpacingMs) return;
+        if (_lastInjectedMove.HasValue && FocusPolicy.Within(time, _lastInjectedMove.Value, RemoteMoveSpacingMs - 1)) return;
         _lastInjectedMove = time;
         Push(_injectedMoves, ref _injectedMoveNext, ref _injectedMoveCount, time);
         if (_remoteSince == null && RemoteControlPattern(_injectedMoves, _injectedMoveCount, time))
@@ -213,7 +216,7 @@ internal sealed class InputTracker : NativeWindow, IDisposable
     public bool RemoteControlActive(int time)
     {
         if (_remoteSince == null || _lastInjectedMove == null) return false;
-        if (FocusPolicy.Elapsed(time, _lastInjectedMove.Value) <= RemoteIdleMs) return true;
+        if (FocusPolicy.Within(time, _lastInjectedMove.Value, RemoteIdleMs)) return true;
         _remoteSince = null;
         _injectedMoveCount = 0;
         return false;
@@ -225,11 +228,11 @@ internal sealed class InputTracker : NativeWindow, IDisposable
     {
         if (count < samples.Length) return false;
         foreach (int t in samples)
-            if (FocusPolicy.Elapsed(now, t) > RemoteDetectSpanMs) return false;
+            if (!FocusPolicy.Within(now, t, RemoteDetectSpanMs)) return false;
         return true;
     }
 
-    private void OnKey(ushort vk, bool down, int time)
+    private void OnKey(ushort vk, bool down, bool extended, int time)
     {
         switch (vk)
         {
@@ -237,6 +240,10 @@ internal sealed class InputTracker : NativeWindow, IDisposable
                 return;
             case 0x11:
                 _ctrl = down;
+                return;
+            case 0x12 when extended && (down ? AltGrLayout.IsActive() : _altGr):
+                // AltGr is how many layouts type @, {, € or accented letters, so it's typing rather than a shortcut.
+                _altGr = down;
                 return;
             case 0x12:
                 _alt = down;
@@ -248,6 +255,7 @@ internal sealed class InputTracker : NativeWindow, IDisposable
                 _win = down;
                 Push(_intents, ref _intentNext, ref _intentCount, time);
                 return;
+            case Native.VK_NOOP: // NoFocusSteal's own key press, see FocusMonitor.ForceForeground.
             case 0xFF: // Fake key sent as part of escaped sequences.
                 return;
         }
@@ -260,7 +268,9 @@ internal sealed class InputTracker : NativeWindow, IDisposable
         if (_alt && !IsPhysicallyDown(0x12)) _alt = false;
         if (_win && !IsPhysicallyDown(0x5B) && !IsPhysicallyDown(0x5C)) _win = false;
 
-        if (_ctrl || _alt || _win || IsIntentKey(vk))
+        if (_altGr && !IsPhysicallyDown(0xA5)) _altGr = false;
+
+        if (IsRequest(vk, _ctrl, _alt, _altGr, _win))
             Push(_intents, ref _intentNext, ref _intentCount, time);
         else
             Push(_typing, ref _typingNext, ref _typingCount, time);
@@ -270,6 +280,11 @@ internal sealed class InputTracker : NativeWindow, IDisposable
     private static extern short GetAsyncKeyState(int vKey);
 
     private static bool IsPhysicallyDown(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
+
+    /// <summary>Whether a key press asks for something (a shortcut, Enter, F5...) rather than being typing.
+    /// Windows reports AltGr as Ctrl+Alt, so Ctrl means nothing while AltGr is down.</summary>
+    internal static bool IsRequest(ushort vk, bool ctrl, bool alt, bool altGr, bool win) =>
+        (ctrl && !altGr) || alt || win || IsIntentKey(vk);
 
     internal static bool IsIntentKey(ushort vk) =>
         vk == 0x09 // Tab

@@ -23,6 +23,7 @@ internal sealed class LogForm : Form
     private readonly ContextMenuStrip _rowMenu;
     private bool _reallyClose;
     private bool _syncing;
+    private string _warning;
 
     private static readonly (ProtectionMode Mode, string Text)[] Modes =
     {
@@ -121,7 +122,15 @@ internal sealed class LogForm : Form
         _syncing = false;
     }
 
-    public void SetStatus(string text) => _status.Text = text;
+    /// <summary>Shown in the status bar in place of the summary.</summary>
+    public string Warning
+    {
+        set
+        {
+            _warning = value;
+            UpdateSummary();
+        }
+    }
 
     private void OnAdded(LogEntry e)
     {
@@ -170,13 +179,18 @@ internal sealed class LogForm : Form
 
     private void UpdateSummary()
     {
+        if (_warning != null)
+        {
+            _status.Text = _warning;
+            return;
+        }
         var entries = _log.Entries;
         int blocked = entries.Count(e => e.Verdict == Verdict.Blocked);
         var suspicious = entries.Where(e => e.IsSuspicious).ToList();
         string top = suspicious.GroupBy(e => e.Window.ExeName, StringComparer.OrdinalIgnoreCase)
             .OrderByDescending(g => g.Count()).Select(g => $"{g.Key} ({g.Count()})").FirstOrDefault();
-        SetStatus($"{entries.Count} focus changes this session, {blocked} blocked, {suspicious.Count} suspicious."
-                  + (top != null ? " Top suspect: " + top : ""));
+        _status.Text = $"{entries.Count} focus changes this session, {blocked} blocked, {suspicious.Count} suspicious."
+                  + (top != null ? " Top suspect: " + top : "");
     }
 
     private LogEntry SelectedEntry => _list.SelectedItems.Count > 0 ? _list.SelectedItems[0].Tag as LogEntry : null;
@@ -202,7 +216,7 @@ internal sealed class LogForm : Form
         if (File.Exists(entry.Window.ExePath))
             _rowMenu.Items.Add("Open file location", null, (_, _) =>
                 Process.Start("explorer.exe", "/select,\"" + entry.Window.ExePath + "\""));
-        _rowMenu.Items.Add("Copy details", null, (_, _) => Clipboard.SetText(Details(entry)));
+        _rowMenu.Items.Add("Copy details", null, (_, _) => Copy(Details(entry)));
     }
 
     private void AddRuleItems(string key, string what, string shortName)
@@ -220,6 +234,18 @@ internal sealed class LogForm : Form
     {
         _settings.SetRule(exe, rule);
         _settings.Save();
+    }
+
+    private static void Copy(string text)
+    {
+        try
+        {
+            Clipboard.SetText(text);
+        }
+        catch (System.Runtime.InteropServices.ExternalException)
+        {
+            MessageBox.Show("Another program is using the clipboard. Try again.", "NoFocusSteal");
+        }
     }
 
     private static string Details(LogEntry e) =>

@@ -27,7 +27,7 @@ internal sealed class FocusMonitor : IDisposable
     private readonly InputTracker _input;
     private readonly Native.WinEventDelegate _callback;
     private readonly Queue<Pending> _pending = new();
-    private bool _draining;
+    private bool _draining, _retry;
 
     // Windows doesn't always announce a foreground change. An app that steals by borrowing your window's input
     // connection (AttachThreadInput) can take over with no EVENT_SYSTEM_FOREGROUND at all, or finish taking
@@ -38,9 +38,15 @@ internal sealed class FocusMonitor : IDisposable
     private readonly Native.WinEventDelegate _focusCallback;
     private IntPtr _focusHook;
     private IntPtr _lastSeenForeground;
+    // The last change that was noticed by checking rather than by an announcement, to recognise its announcement
+    // when that arrives afterwards.
+    private IntPtr _polledHwnd;
+    private int _polledAt;
+    // When we last sent a key of our own; it shows up in the system's last-input time before we see it arrive.
+    private int? _ownKeyAt;
     private readonly BurstCollapser _bursts = new();
     private readonly Dictionary<string, List<int>> _recentBlocks = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, int> _pausedUntil = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _pausedAt = new(StringComparer.OrdinalIgnoreCase);
     // When each kind of window last grabbed focus uninvited; those get no benefit of the doubt after your clicks.
     private readonly Dictionary<string, int> _lastMisbehaved = new(StringComparer.OrdinalIgnoreCase);
     // The Windows 11 input-method bug fires on every click, so log it at most once a minute.
@@ -79,6 +85,12 @@ internal sealed class FocusMonitor : IDisposable
 
     public void Start()
     {
+        if (_settings.Policy.Mode != ProtectionMode.Off) Listen();
+    }
+
+    private void Listen()
+    {
+        _tracked = null;
         IntPtr fg = Native.GetForegroundWindow();
         if (fg != IntPtr.Zero)
         {
@@ -90,14 +102,36 @@ internal sealed class FocusMonitor : IDisposable
         _focusHook = Native.SetWinEventHook(Native.EVENT_OBJECT_FOCUS, Native.EVENT_OBJECT_FOCUS,
             IntPtr.Zero, _focusCallback, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
         _lastSeenForeground = fg;
+        _polledHwnd = IntPtr.Zero;
+        _input.Listen(true);
         _pollTimer.Start();
     }
 
-    public void ApplySettings() => _input.TrustInjectedInput = _settings.TrustInjectedInput;
+    private void StopListening()
+    {
+        _pollTimer.Stop();
+        if (_hook != IntPtr.Zero) Native.UnhookWinEvent(_hook);
+        _hook = IntPtr.Zero;
+        if (_focusHook != IntPtr.Zero) Native.UnhookWinEvent(_focusHook);
+        _focusHook = IntPtr.Zero;
+        _input.Listen(false);
+        foreach (var held in _bursts.Flush()) _log.Add(held);
+    }
+
+    /// <summary>Call after changing the settings. When protection is off, nothing is watched at all.</summary>
+    public void ApplySettings()
+    {
+        _input.TrustInjectedInput = _settings.TrustInjectedInput;
+        bool wanted = _settings.Policy.Mode != ProtectionMode.Off;
+        if (wanted && !_pollTimer.Enabled) Listen();
+        else if (!wanted && _pollTimer.Enabled) StopListening();
+    }
 
     private void OnWinEvent(IntPtr hook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
     {
         if (hwnd == IntPtr.Zero || idObject != 0) return;
+        // Already noticed and judged by CheckForeground before this announcement got here.
+        if (hwnd == _polledHwnd && FocusPolicy.Elapsed(unchecked((int)time), _polledAt) <= 0) return;
         Enqueue(hwnd, unchecked((int)time));
     }
 
@@ -107,7 +141,10 @@ internal sealed class FocusMonitor : IDisposable
         if (fg == IntPtr.Zero || fg == _lastSeenForeground) return;
         _lastSeenForeground = fg;
         if (_tracked != null && fg == _tracked.Hwnd) return;
-        Enqueue(fg, Environment.TickCount);
+        int now = Environment.TickCount;
+        Enqueue(fg, now);
+        _polledHwnd = fg;
+        _polledAt = now;
     }
 
     private void Enqueue(IntPtr hwnd, int time)
@@ -161,13 +198,27 @@ internal sealed class FocusMonitor : IDisposable
             var p = _pending.Dequeue();
             try
             {
+                _polledHwnd = IntPtr.Zero;
+                _retry = false;
                 Evaluate(p);
+                NoteJudged(p.Window.Hwnd);
             }
             catch (Exception ex)
             {
                 Trace.WriteLine("NoFocusSteal: evaluate failed: " + ex);
             }
         }
+    }
+
+    /// <summary>
+    /// Remembers the foreground window once it has been judged, so the next check doesn't judge (and log) the same
+    /// change again. If something else is in front by now, it hasn't been judged yet and is left for that check.
+    /// </summary>
+    private void NoteJudged(IntPtr judged)
+    {
+        IntPtr fg = Native.GetForegroundWindow();
+        if (_retry) _lastSeenForeground = IntPtr.Zero;
+        else if (fg == judged || (_tracked != null && fg == _tracked.Hwnd)) _lastSeenForeground = fg;
     }
 
     private void Evaluate(Pending p)
@@ -179,7 +230,7 @@ internal sealed class FocusMonitor : IDisposable
         // system-wide last-input time. Count it as a deliberate action rather than risk blocking the user.
         // Compare against input seen around that moment, not the latest input: mouse moves that arrive after
         // the switch (for example once an administrator app loses focus) mustn't hide a click we never saw.
-        if (p.LastInputInfo != 0 && !_input.IsIgnoring && !_input.SawInputNear(p.LastInputInfo))
+        if (p.LastInputInfo != 0 && !(_ownKeyAt is int own && FocusPolicy.Within(p.EventTime, own, 200)) && !_input.SawInputNear(p.LastInputInfo))
             _input.AddIntent(p.LastInputInfo);
 
         PolicyOptions options = _settings.Policy;
@@ -207,7 +258,7 @@ internal sealed class FocusMonitor : IDisposable
                 : _input.LastClickAtOrBefore(unchecked(p.EventTime + ClockSlackMs), w => IsWindowOf(w, prev)),
             InputHiddenFromUs = prev != null && prev.Elevated && !WindowInfo.SelfElevated,
             NextIsRepeatOffender = _lastMisbehaved.TryGetValue(BehaviorKey(next), out int misbehaved)
-                                   && FocusPolicy.Elapsed(p.EventTime, misbehaved) <= OffenderMemoryMs,
+                                   && FocusPolicy.Within(p.EventTime, misbehaved, OffenderMemoryMs),
             LastTyping = _input.LastTypingAtOrBefore(p.EventTime),
             FollowsMouse = FollowsMouse(next, p.EventTime),
             NextProcessStart = next.ProcessStartTick,
@@ -250,7 +301,7 @@ internal sealed class FocusMonitor : IDisposable
                     {
                         // Often the switch just hasn't registered yet. Keep your window as the one you're in and
                         // look at the foreground again on the next check, which retries if the thief is still there.
-                        _lastSeenForeground = IntPtr.Zero;
+                        _retry = true;
                     }
                 }
                 else if (alreadyBack && next.IsBogus)
@@ -274,7 +325,7 @@ internal sealed class FocusMonitor : IDisposable
 
         if (next.IsBogus)
         {
-            if (_lastBogusLogged.HasValue && FocusPolicy.Elapsed(p.EventTime, _lastBogusLogged.Value) < BogusLogIntervalMs)
+            if (_lastBogusLogged.HasValue && FocusPolicy.Within(p.EventTime, _lastBogusLogged.Value, BogusLogIntervalMs))
             {
                 _bogusSinceLogged++;
                 return;
@@ -346,7 +397,7 @@ internal sealed class FocusMonitor : IDisposable
 
         // Fallback: Windows lets the process that produced the most recent input set the foreground.
         // Send a key that no program uses, then try again.
-        _input.IgnoreInputFor(200);
+        _ownKeyAt = Environment.TickCount;
         var inputs = new[]
         {
             new Native.INPUT { type = Native.INPUT_KEYBOARD, u = { ki = { wVk = Native.VK_NOOP } } },
@@ -387,16 +438,16 @@ internal sealed class FocusMonitor : IDisposable
     }
 
     private bool IsPaused(string exe, int now) =>
-        _pausedUntil.TryGetValue(exe, out int until) && FocusPolicy.Elapsed(until, now) > 0;
+        _pausedAt.TryGetValue(exe, out int at) && FocusPolicy.Within(now, at, FightPauseMs);
 
     /// <summary>Records a block and returns true if the app has now been blocked so often that we back off.</summary>
     private bool CountBlock(string exe, int now)
     {
         if (!_recentBlocks.TryGetValue(exe, out var times)) _recentBlocks[exe] = times = new List<int>();
-        times.RemoveAll(t => FocusPolicy.Elapsed(now, t) > FightWindowMs);
+        times.RemoveAll(t => !FocusPolicy.Within(now, t, FightWindowMs));
         times.Add(now);
         if (times.Count < FightLimit) return false;
-        _pausedUntil[exe] = unchecked(now + FightPauseMs);
+        _pausedAt[exe] = now;
         times.Clear();
         return true;
     }
@@ -405,12 +456,8 @@ internal sealed class FocusMonitor : IDisposable
 
     public void Dispose()
     {
-        if (_hook != IntPtr.Zero) Native.UnhookWinEvent(_hook);
-        _hook = IntPtr.Zero;
-        if (_focusHook != IntPtr.Zero) Native.UnhookWinEvent(_focusHook);
-        _focusHook = IntPtr.Zero;
+        StopListening();
         _pollTimer.Dispose();
-        foreach (var held in _bursts.Flush()) _log.Add(held);
         _input.Dispose();
     }
 }

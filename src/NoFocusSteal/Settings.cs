@@ -51,22 +51,7 @@ internal sealed class Settings
         {
             if (!File.Exists(FilePath)) return s;
             s.FirstRun = false;
-            foreach (string raw in File.ReadAllLines(FilePath))
-            {
-                string line = raw.Trim();
-                if (line.Length == 0 || line.StartsWith("#") || line.StartsWith(";")) continue;
-                int eq = line.IndexOf('=');
-                if (eq <= 0) continue;
-                string key = line.Substring(0, eq).Trim();
-                string value = line.Substring(eq + 1).Trim();
-
-                if (key.StartsWith("allow:", StringComparison.OrdinalIgnoreCase))
-                    s.Rules[key.Substring(6)] = AppRule.Allow;
-                else if (key.StartsWith("block:", StringComparison.OrdinalIgnoreCase))
-                    s.Rules[key.Substring(6)] = AppRule.Block;
-                else
-                    s.Apply(key, value);
-            }
+            s.Parse(ReadLines(FilePath));
         }
         catch
         {
@@ -75,12 +60,48 @@ internal sealed class Settings
         return s;
     }
 
+    /// <summary>Reads the file, waiting out an editor or antivirus that has it open: falling back to defaults here
+    /// would lose the user's rules at the next save.</summary>
+    private static string[] ReadLines(string path)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return File.ReadAllLines(path);
+            }
+            catch (IOException) when (attempt < 10)
+            {
+                System.Threading.Thread.Sleep(50);
+            }
+        }
+    }
+
+    internal void Parse(IEnumerable<string> lines)
+    {
+        foreach (string raw in lines)
+        {
+            string line = raw.Trim();
+            if (line.Length == 0 || line.StartsWith("#") || line.StartsWith(";")) continue;
+            bool allow = line.StartsWith("allow:", StringComparison.OrdinalIgnoreCase);
+            bool rule = allow || line.StartsWith("block:", StringComparison.OrdinalIgnoreCase);
+            // File names and window classes may contain "=" themselves; the value of a rule never does.
+            int eq = rule ? line.LastIndexOf('=') : line.IndexOf('=');
+            if (eq <= 0) continue;
+            string key = line.Substring(0, eq).Trim();
+            string value = line.Substring(eq + 1).Trim();
+
+            if (!rule) Apply(key, value);
+            else if (key.Length > 6 && ParseBool(value, true)) Rules[key.Substring(6).Trim()] = allow ? AppRule.Allow : AppRule.Block;
+        }
+    }
+
     private void Apply(string key, string value)
     {
         switch (key.ToLowerInvariant())
         {
             case "mode":
-                if (Enum.TryParse(value, true, out ProtectionMode mode)) Policy.Mode = mode;
+                if (Enum.TryParse(value, true, out ProtectionMode mode) && Enum.IsDefined(typeof(ProtectionMode), mode)) Policy.Mode = mode;
                 break;
             case "typingwindowms":
                 Policy.TypingWindowMs = ParseMs(value, Policy.TypingWindowMs);
@@ -130,7 +151,11 @@ internal sealed class Settings
             };
             lines.AddRange(Rules.OrderBy(r => r.Key, StringComparer.OrdinalIgnoreCase)
                 .Select(r => (r.Value == AppRule.Allow ? "allow:" : "block:") + r.Key + "=1"));
-            File.WriteAllLines(FilePath, lines);
+            // Replace the file in one step, so a crash or power cut can't leave half of it.
+            string temp = FilePath + ".tmp";
+            File.WriteAllLines(temp, lines);
+            if (File.Exists(FilePath)) File.Replace(temp, FilePath, null);
+            else File.Move(temp, FilePath);
             FirstRun = false;
         }
         catch

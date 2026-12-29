@@ -1,6 +1,5 @@
 using System;
 using System.Linq;
-using System.Threading;
 using System.Windows.Forms;
 
 namespace NoFocusSteal;
@@ -28,29 +27,21 @@ internal static class Program
 
         bool startHidden = args.Any(a => a.Equals("--tray", StringComparison.OrdinalIgnoreCase));
 
-        using var mutex = new Mutex(true, MutexName, out bool firstInstance);
-        using var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
-        if (!firstInstance)
+        using var instance = SingleInstance.Acquire(MutexName, ShowEventName);
+        if (!instance.IsFirst)
         {
             // Already running: bring up its window instead of starting a second copy.
-            if (!startHidden) showEvent.Set();
+            if (startHidden) return 0;
+            if (instance.Unreachable)
+                MessageBox.Show("NoFocusSteal is already running as administrator. Look for its icon in the tray.",
+                    "NoFocusSteal", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            else
+                instance.SignalShow();
             return 0;
         }
 
         var app = new TrayApp(startHidden);
-        var listener = new Thread(() =>
-        {
-            try
-            {
-                while (showEvent.WaitOne()) app.ShowFromOtherInstance();
-            }
-            catch (ObjectDisposedException)
-            {
-                // Shutting down.
-            }
-        }) { IsBackground = true };
-        listener.Start();
-
+        instance.Listen(app.ShowFromOtherInstance);
         Application.Run(app);
         return 0;
     }

@@ -192,5 +192,12 @@ public static class FocusPolicy
     /// <summary>Milliseconds from <paramref name="earlier"/> to <paramref name="later"/>, safe across tick-count wraparound.</summary>
     public static int Elapsed(int later, int earlier) => unchecked(later - earlier);
 
+    /// <summary>
+    /// True if <paramref name="then"/> was at most <paramref name="ms"/> before <paramref name="now"/>. The tick count
+    /// wraps, so a time remembered for more than 24.8 days looks like the future; that must not count as recent.
+    /// A second of slack covers events that are handled slightly out of order.
+    /// </summary>
+    public static bool Within(int now, int then, int ms) => Elapsed(now, then) is var e && e >= -1000 && e <= ms;
+
     private static Decision Allow(string reason) => new Decision(Verdict.Allowed, reason);
 }
