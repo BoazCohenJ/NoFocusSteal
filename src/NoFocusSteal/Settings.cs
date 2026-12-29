@@ -24,6 +24,8 @@ internal sealed class Settings
     public PolicyOptions Policy { get; } = new PolicyOptions();
     public bool Notify = true;
     public bool TrustInjectedInput;
+    /// <summary>Stay in the tray on launch, however the app is started (own shortcut, Task Scheduler, ...).</summary>
+    public bool StartMinimized;
     public bool FirstRun = true;
     public Dictionary<string, AppRule> Rules { get; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -92,6 +94,9 @@ internal sealed class Settings
             case "notify":
                 Notify = ParseBool(value, Notify);
                 break;
+            case "startminimized":
+                StartMinimized = ParseBool(value, StartMinimized);
+                break;
             case "trustinjectedinput":
                 TrustInjectedInput = ParseBool(value, TrustInjectedInput);
                 break;
@@ -115,6 +120,8 @@ internal sealed class Settings
                 "# Strict mode: how long an app you just launched may take to show its window.",
                 "launchGraceMs=" + Policy.LaunchGraceMs.ToString(CultureInfo.InvariantCulture),
                 "notify=" + (Notify ? "true" : "false"),
+                "# Stay in the tray when started, without opening the focus log window.",
+                "startMinimized=" + (StartMinimized ? "true" : "false"),
                 "# Count software-generated input (remote desktop, KVM and on-screen keyboard tools) as yours.",
                 "trustInjectedInput=" + (TrustInjectedInput ? "true" : "false"),
                 "",
@@ -142,8 +149,25 @@ internal sealed class Settings
         set
         {
             using var key = Registry.CurrentUser.CreateSubKey(RunKey);
-            if (value) key.SetValue(RunValue, "\"" + System.Windows.Forms.Application.ExecutablePath + "\" --tray");
+            if (value) key.SetValue(RunValue, StartupCommand);
             else key.DeleteValue(RunValue, false);
+        }
+    }
+
+    private static string StartupCommand => "\"" + System.Windows.Forms.Application.ExecutablePath + "\" --tray";
+
+    /// <summary>If "Start with Windows" is on but points at an old location of the exe, point it at this one.</summary>
+    public static void RepairStartupEntry()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RunKey, true);
+            if (key?.GetValue(RunValue) is string current && !current.Equals(StartupCommand, StringComparison.OrdinalIgnoreCase))
+                key.SetValue(RunValue, StartupCommand);
+        }
+        catch
+        {
+            // Registry locked down: leave the entry as it is.
         }
     }
 

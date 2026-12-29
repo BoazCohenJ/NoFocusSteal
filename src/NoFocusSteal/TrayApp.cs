@@ -21,7 +21,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly Icon _iconOn, _iconOff;
     private readonly Dictionary<ProtectionMode, ToolStripMenuItem> _modeItems = new();
     private readonly Dictionary<string, DateTime> _lastNotified = new(StringComparer.OrdinalIgnoreCase);
-    private readonly ToolStripMenuItem _notifyItem, _startupItem;
+    private readonly ToolStripMenuItem _notifyItem, _startupItem, _minimizedItem;
     private LogForm _form;
 
     public TrayApp(bool startHidden)
@@ -61,8 +61,15 @@ internal sealed class TrayApp : ApplicationContext
             }
             SyncMenu();
         });
+        _minimizedItem = new ToolStripMenuItem("Start minimized to tray", null, (_, _) =>
+        {
+            _settings.StartMinimized = !_settings.StartMinimized;
+            _settings.Save();
+            SyncMenu();
+        });
         menu.Items.Add(_notifyItem);
         menu.Items.Add(_startupItem);
+        menu.Items.Add(_minimizedItem);
         menu.Items.Add("Rules...", null, (_, _) => ShowLog().ShowRules());
         menu.Items.Add("Website and help", null, (_, _) => OpenUrl(HomePage));
         menu.Items.Add(new ToolStripSeparator());
@@ -77,8 +84,12 @@ internal sealed class TrayApp : ApplicationContext
         _tray.BalloonTipClicked += (_, _) => ShowLog();
 
         _monitor.Start();
+        Settings.RepairStartupEntry();
         SyncMenu();
 
+        // Stay in the tray when started by Windows (--tray) or when the user asked for it,
+        // whichever way they launch it. The very first run always shows the window.
+        if (_settings.StartMinimized && !_settings.FirstRun) startHidden = true;
         if (_settings.FirstRun)
         {
             _settings.Save();
@@ -110,6 +121,7 @@ internal sealed class TrayApp : ApplicationContext
     {
         foreach (var pair in _modeItems) pair.Value.Checked = pair.Key == _settings.Policy.Mode;
         _notifyItem.Checked = _settings.Notify;
+        _minimizedItem.Checked = _settings.StartMinimized;
         try
         {
             _startupItem.Checked = Settings.StartWithWindows;

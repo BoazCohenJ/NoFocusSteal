@@ -36,7 +36,9 @@ NoFocusSteal is a tiny tray app that puts focus back where you were typing the m
 
 1. Download [`NoFocusSteal.exe`](https://github.com/BoazCohenJ/NoFocusSteal/releases/latest/download/NoFocusSteal.exe) from the [latest release](https://github.com/BoazCohenJ/NoFocusSteal/releases/latest).
 2. Put it anywhere (for example `%LOCALAPPDATA%\NoFocusSteal\`) and run it.
-3. Right-click the tray icon and tick **Start with Windows**.
+3. Right-click the tray icon and tick **Start with Windows**. It then starts quietly in the tray at sign-in.
+
+If you start it some other way (your own shortcut, Task Scheduler), tick **Start minimized to tray** in the same menu, or add `--tray` to the command line, so the focus log window doesn't open.
 
 The exe isn't code-signed yet, so SmartScreen may show "Windows protected your PC". Click **More info → Run anyway**, or build it yourself (below). Release builds are compiled by [GitHub Actions](.github/workflows/build.yml) from the tagged source and come with a SHA-256 checksum.
 
