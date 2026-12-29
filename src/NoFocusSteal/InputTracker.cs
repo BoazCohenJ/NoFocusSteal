@@ -23,8 +23,8 @@ internal sealed class InputTracker : NativeWindow, IDisposable
     private int _intentCount, _intentNext, _typingCount, _typingNext, _moveCount, _moveNext;
     private int _lastMoveRecorded;
     private bool _ctrl, _alt, _altGr, _win;
-    private IntPtr _buffer = Marshal.AllocHGlobal(256);
-    private uint _bufferSize = 256;
+    private const uint BufferSize = 256;
+    private IntPtr _buffer = Marshal.AllocHGlobal((int)BufferSize);
 
     public InputTracker()
     {
@@ -54,6 +54,9 @@ internal sealed class InputTracker : NativeWindow, IDisposable
     /// <summary>Treat input synthesized by software (remote desktop tools, on-screen keyboards) like real input.
     /// Off by default, because the classic focus-stealing trick is to fake an Alt keypress.</summary>
     public bool TrustInjectedInput { get; set; }
+
+    /// <summary>Raised with its time for every input, before it is counted.</summary>
+    public event Action<int> Received;
 
     /// <summary>Tick of the last raw input event of any kind, including mouse moves and injected input.</summary>
     public int LastAnyInput { get; private set; }
@@ -123,17 +126,13 @@ internal sealed class InputTracker : NativeWindow, IDisposable
 
     private void OnRawInput(IntPtr hRawInput, int time)
     {
+        Received?.Invoke(time); // before the buffer is filled: this can handle further input
         uint headerSize = (uint)(8 + 2 * IntPtr.Size);
-        uint size = 0;
-        Native.GetRawInputData(hRawInput, Native.RID_INPUT, IntPtr.Zero, ref size, headerSize);
-        if (size == 0) return;
-        if (size > _bufferSize)
-        {
-            Marshal.FreeHGlobal(_buffer);
-            _buffer = Marshal.AllocHGlobal((int)size);
-            _bufferSize = size;
-        }
-        if (Native.GetRawInputData(hRawInput, Native.RID_INPUT, _buffer, ref size, headerSize) != size) return;
+        // Mouse and keyboard packets are at most 48 bytes, so the buffer always fits them; a gaming mouse sends
+        // thousands a second, so don't ask for the size first.
+        uint size = BufferSize;
+        uint got = Native.GetRawInputData(hRawInput, Native.RID_INPUT, _buffer, ref size, headerSize);
+        if (got == 0 || got == uint.MaxValue) return;
 
         uint type = (uint)Marshal.ReadInt32(_buffer, 0);
         IntPtr device = Marshal.ReadIntPtr(_buffer, 8);

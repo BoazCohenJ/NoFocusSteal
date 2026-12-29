@@ -28,20 +28,29 @@ internal sealed class FocusMonitor : IDisposable
     private readonly Native.WinEventDelegate _callback;
     private readonly Queue<Pending> _pending = new();
     private bool _draining, _retry;
+    // The window we're still trying to take focus back from, and how many tries that has taken. Our own retries
+    // aren't new grabs: they must not make an app look like it's fighting back, or fill the log.
+    private const int RetryLimit = 40;
+    private IntPtr _retryHwnd;
+    private int _retries;
 
     // Windows doesn't always announce a foreground change. An app that steals by borrowing your window's input
     // connection (AttachThreadInput) can take over with no EVENT_SYSTEM_FOREGROUND at all, or finish taking
     // over after the announcement, when asking "who's in front?" still named your window. So also check the
     // foreground window on every keyboard-focus change and about 60 times a second, and judge any change
     // nobody announced like an announced one.
-    private readonly Timer _pollTimer = new() { Interval = 15 };
+    // While you're away from the keyboard and mouse there's nothing to protect, so check less often then; the first
+    // input after that checks at once, before it is counted.
+    private const int PollMs = 15, IdlePollMs = 100, IdleAfterMs = 5000;
+    private readonly Timer _pollTimer = new() { Interval = PollMs };
     private readonly Native.WinEventDelegate _focusCallback;
     private IntPtr _focusHook;
     private IntPtr _lastSeenForeground;
-    // The last change that was noticed by checking rather than by an announcement, to recognise its announcement
-    // when that arrives afterwards.
-    private IntPtr _polledHwnd;
-    private int _polledAt;
+    // The last window that was judged and when that was finished. One change is often noticed twice, by checking and
+    // by its announcement, and the second notice can come in while the first is still being handled.
+    private IntPtr _judgedHwnd;
+    private int _judgedAt;
+    private int _lastInputAt;
     // When we last sent a key of our own; it shows up in the system's last-input time before we see it arrive.
     private int? _ownKeyAt;
     private readonly BurstCollapser _bursts = new();
@@ -72,9 +81,18 @@ internal sealed class FocusMonitor : IDisposable
         _input = new InputTracker { TrustInjectedInput = settings.TrustInjectedInput };
         _callback = OnWinEvent;
         _focusCallback = (_, _, _, _, _, _, _) => CheckForeground();
+        _input.Received += time =>
+        {
+            _lastInputAt = time;
+            if (_pollTimer.Interval == PollMs) return;
+            _pollTimer.Interval = PollMs;
+            CheckForeground();
+        };
         _pollTimer.Tick += (_, _) =>
         {
             CheckForeground();
+            if (_pollTimer.Interval == PollMs && !FocusPolicy.Within(Environment.TickCount, _lastInputAt, IdleAfterMs))
+                _pollTimer.Interval = IdlePollMs;
             foreach (var held in _bursts.Tick(Environment.TickCount)) _log.Add(held);
         };
     }
@@ -102,7 +120,10 @@ internal sealed class FocusMonitor : IDisposable
         _focusHook = Native.SetWinEventHook(Native.EVENT_OBJECT_FOCUS, Native.EVENT_OBJECT_FOCUS,
             IntPtr.Zero, _focusCallback, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
         _lastSeenForeground = fg;
-        _polledHwnd = IntPtr.Zero;
+        _judgedHwnd = IntPtr.Zero;
+        _retryHwnd = IntPtr.Zero;
+        _lastInputAt = Environment.TickCount;
+        _pollTimer.Interval = PollMs;
         _input.Listen(true);
         _pollTimer.Start();
     }
@@ -130,8 +151,6 @@ internal sealed class FocusMonitor : IDisposable
     private void OnWinEvent(IntPtr hook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
     {
         if (hwnd == IntPtr.Zero || idObject != 0) return;
-        // Already noticed and judged by CheckForeground before this announcement got here.
-        if (hwnd == _polledHwnd && FocusPolicy.Elapsed(unchecked((int)time), _polledAt) <= 0) return;
         Enqueue(hwnd, unchecked((int)time));
     }
 
@@ -141,10 +160,7 @@ internal sealed class FocusMonitor : IDisposable
         if (fg == IntPtr.Zero || fg == _lastSeenForeground) return;
         _lastSeenForeground = fg;
         if (_tracked != null && fg == _tracked.Hwnd) return;
-        int now = Environment.TickCount;
-        Enqueue(fg, now);
-        _polledHwnd = fg;
-        _polledAt = now;
+        Enqueue(fg, Environment.TickCount);
     }
 
     private void Enqueue(IntPtr hwnd, int time)
@@ -198,10 +214,14 @@ internal sealed class FocusMonitor : IDisposable
             var p = _pending.Dequeue();
             try
             {
-                _polledHwnd = IntPtr.Zero;
+                // The change we just handled, noticed a second time. If the window is in front again, it's a new one.
+                if (p.Window.Hwnd == _judgedHwnd && FocusPolicy.Elapsed(p.EventTime, _judgedAt) <= 0
+                    && Native.GetForegroundWindow() != p.Window.Hwnd) continue;
                 _retry = false;
                 Evaluate(p);
                 NoteJudged(p.Window.Hwnd);
+                _judgedHwnd = _retry ? IntPtr.Zero : p.Window.Hwnd;
+                _judgedAt = Environment.TickCount;
             }
             catch (Exception ex)
             {
@@ -224,6 +244,9 @@ internal sealed class FocusMonitor : IDisposable
     private void Evaluate(Pending p)
     {
         WindowInfo next = p.Window;
+        bool retrying = _retryHwnd != IntPtr.Zero && next.Hwnd == _retryHwnd;
+        _retryHwnd = IntPtr.Zero;
+        if (!retrying) _retries = 0;
         if (_tracked != null && next.Hwnd == _tracked.Hwnd) return;
 
         // Input that Raw Input didn't report (touch, pen, some accessibility tools) still shows up in the
@@ -287,7 +310,7 @@ internal sealed class FocusMonitor : IDisposable
             }
             else
             {
-                bool fighting = !next.IsBogus && CountBlock(BehaviorKey(next), p.EventTime);
+                bool fighting = !next.IsBogus && (retrying ? GiveUp(BehaviorKey(next), p.EventTime) : CountBlock(BehaviorKey(next), p.EventTime));
                 if (!TakeFocusBack(prev, next, out bool alreadyBack))
                 {
                     if (next.Elevated && !WindowInfo.SelfElevated)
@@ -302,6 +325,7 @@ internal sealed class FocusMonitor : IDisposable
                         // Often the switch just hasn't registered yet. Keep your window as the one you're in and
                         // look at the foreground again on the next check, which retries if the thief is still there.
                         _retry = true;
+                        _retryHwnd = next.Hwnd;
                     }
                 }
                 else if (alreadyBack && next.IsBogus)
@@ -313,6 +337,7 @@ internal sealed class FocusMonitor : IDisposable
                 }
                 if (fighting)
                     entry.Note = Join(entry.Note, "(it keeps fighting back; leaving it alone for a minute)");
+                if (retrying && !fighting) return; // logged when it was first blocked
                 Flash(next);
             }
         }
@@ -449,6 +474,15 @@ internal sealed class FocusMonitor : IDisposable
         if (times.Count < FightLimit) return false;
         _pausedAt[exe] = now;
         times.Clear();
+        return true;
+    }
+
+    /// <summary>Counts another try at taking focus back, and returns true if it has failed for so long that we back off.</summary>
+    private bool GiveUp(string exe, int now)
+    {
+        if (++_retries < RetryLimit) return false;
+        _pausedAt[exe] = now;
+        _retries = 0;
         return true;
     }
 
